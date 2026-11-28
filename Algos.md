@@ -1,0 +1,768 @@
+> Synced from [`backend/algo/README.md`](https://github.com/kevincong/ibclient/blob/main/backend/algo/README.md). Edit it there, not here.
+
+# Trading Algos — Operations Runbook
+
+Standalone strategies that trade through the FastAPI backend. Each one runs as
+its own process, but **none of them opens an IBKR connection** — they drive the
+backend REST API over HTTP (default `http://localhost:8000`, override with
+`BACKEND_URL`), so the backend keeps the single IB session and the algos never
+compete with it (or each other) for market data.
+
+```
+top_trade_rate ────────┐
+soxl_soxs ─────────────┤
+orb ───────────────────┤     ┌──────────────┐        ┌─────────────┐
+vwap_reversion ────────┼─────│ FastAPI      │── IB ──│ TWS/Gateway │
+gap_continuation ──────┤     │              │        │             │
+news_sentiment ────────┤HTTP │ backend      │  API   └─────────────┘
+etf_dual_momentum ─────┤     │ (1 session)  │
+rsi_pullback ──────────┤     └──────────────┘
+pairs_stat_arb ────────┤
+order_flow_imbalance ──┤
+option_regime ─────────┘
+```
+
+Backend positions (`GET /positions/`) are every algo's source of truth for
+what is held; on restart each algo adopts its existing positions and re-arms
+protective stops rather than double-buying.
+
+## Shared conventions
+
+All algos follow the same execution rules (mechanics in `utils/`):
+
+- **Marketable limits priced off the live bid/ask** (`/market/quote`): buys
+  cross the ask, sells cross the bid, plus a small buffer. Never off a stale
+  "last".
+- **Spread gate**: no new entry when `spread/mid` exceeds the algo's
+  `MAX_SPREAD_PCT` — the round-trip cost would eat the edge. Exits never gate.
+- **Orders never rest**: an unfilled or partially filled limit is cancelled
+  immediately, so it can't fill later as an orphan and grow the position.
+- **Entries carry their stop**: the RTH entry algos (ORB, VWAP reversion, gap
+  continuation, top trade rate, order-flow imbalance) enter via `BackendClient.buy_with_stop`, an
+  IB bracket whose protective stop is live at the broker the instant the entry
+  fills. The stop is priced before the fill, off the limit (the worst-case
+  fill). A partial fill swaps the full-size attached stop for one sized to the
+  filled shares; an attached stop IB rejected is replaced by a standalone one.
+- **Cancel-then-place for protective stops**: never two live SELL stops on one
+  position (two could both fill and flip the book short).
+- **Valid ticks**: the backend snaps every price to a legal increment ($0.01 at
+  or above $1, $0.0001 below), so algos may send raw computed prices.
+- **Daily loss limits** halt new entries for the day; exits always run.
+- **Live data only**: no algo opens a position, and no software stop acts,
+  while the backend reports market data isn't live (another session on the
+  same IBKR username — typically the mobile app — holds the live feed, so
+  prices are delayed/frozen). Broker-held stops keep working; software stops
+  hold their last trusted level until live data returns.
+- **Per-run logs** are written to `backend/algo/logs/<name>_<timestamp>.log`.
+
+## Running
+
+The backend must be up first (`./start.sh start` or `fastapi dev backend/main.py`).
+
+```bash
+python backend/algo/top_trade_rate_algo.py
+python backend/algo/soxl_soxs_momentum_algo.py
+python backend/algo/opening_range_breakout_algo.py
+python backend/algo/vwap_reversion_algo.py
+python backend/algo/gap_continuation_algo.py
+python backend/algo/news_sentiment_algo.py
+python backend/algo/etf_dual_momentum_algo.py
+python backend/algo/rsi_pullback_algo.py
+python backend/algo/pairs_stat_arb_algo.py
+python backend/algo/order_flow_imbalance_algo.py
+python backend/algo/option_regime_algo.py
+python backend/algo/utils/book_recorder.py      # records Level 2 books; never trades
+python backend/algo/utils/quote_recorder.py     # records bid/ask in every session; never trades
+python backend/algo/utils/scan_recorder.py      # records IB scanner results; never trades
+python backend/algo/utils/discord_notifier.py   # fills, hourly highlights, alerts to Discord; never trades
+```
+
+Or from the dashboard: each algo card has **Start**, and while running
+**Stop** and **Stop & flatten** (each behind a confirmation). These call the
+backend's `POST /algos/{key}/start` and `POST /algos/{key}/stop[?flatten=true]`;
+a started algo is a detached process (its own session, so backend reloads
+don't kill it) whose console output goes to `logs/<key>.console.log`.
+
+### Stopping
+
+Every algo's `main()` is `utils.runtime.run_algo`, which understands three
+signals (also usable by hand with `kill`; the pid is in `logs/<key>.pid`):
+
+| Signal | Effect |
+|---|---|
+| `SIGINT` (Ctrl+C) / `SIGTERM` | Stop. Positions **stay open with their broker stops**; the next run adopts them. |
+| `SIGUSR1` | **Stop & flatten**: the run loop is cancelled, the algo closes only the positions *it* holds (`flatten_owned()`, never close-all), cancels their exit orders, then exits. |
+
+Outside regular hours a flatten's closes are marketable limits that may queue
+until the next session.
+
+## The algos
+
+### `top_trade_rate_algo.py` — order-book imbalance (sessions switchable)
+
+Entries depend only on the order book. IBKR's TOP_TRADE_RATE scanner names the
+active stocks every minute, and IB allows only 3 concurrent Level 2 requests,
+so 3 of them are watched at a time (`TTR_DEPTH_LINES`; with the flip exit on,
+held positions it guards take some of them). Other depth users, such as the
+order-flow algo, share those 3 lines.
+
+**Which names get depth** (`TTR_RANK=1` by default; `rank_score` in the algo): every
+scan, each eligible scanner name is scored from data that isn't limited the
+way depth is — its quote (sampled every 10 s) and its 1-minute bars (read once
+per scan and reused for the stop width):
+
+| Part | Weight | |
+|---|---|---|
+| cost | 0.20 | tight spread (0 at 20 bps or wider) |
+| move | 0.15 | median 1-min range against the spread (1 at 20×) |
+| trend | 0.20 | a fast move **either way**: the larger of the last 5 bars' move and the mid's 60-s move, each in units of the stock's 1-min volatility |
+| surge | 0.20 | volume of the last 3 finished bars against the 30 before (1 at 4×) |
+| activity | 0.10 | dollar volume of the last 5 bars, ranked among the candidates |
+| scanner | 0.15 | IB's trade-rate rank |
+
+A part that can't be computed yet (no bars, no quote history) counts 0.5.
+
+Only the top 6 (`TTR_RANK_TOP`) get depth, in turns of 3 minutes
+(`TTR_TURN_SECONDS`); a watched name keeps its turn while it stays within the
+top 8. The top 6 are logged every scan (`rank: ...`), and every ranked name's
+parts, score and mid go to `logs/top_trade_rate_rank.csv` so the ranking can
+be checked against what the stocks did next.
+
+Trend is unsigned on purpose: the algo trades both sides, and nothing tested
+predicts the *direction* of the next 30-60 s. On 20 days of 1-minute bars,
+every apparent "next minute" signal from trade prices (the last bar's return,
+where it closed in its range, recent gains) vanished once a one-bar gap
+removed the bid/ask bounce; recorded mid momentum gave +0.02 to +0.05 with
+intervals spanning zero; and a signed "rising" part made backtests worse
+(−$2,279 vs −$1,473 for the rotation, 20 days). With trend + surge the
+ranking backtested at −$1,128 (better in 4 of 6 seeds/edges) — within the
+noise. The rank log is how to find out live.
+`TTR_RANK=0` brings back the plain rotation (least recently watched first, a
+minute each).
+
+Each watched book is read every second:
+
+    imbalance = (B - A) / (B + A), level i weighted 0.6^i, top 5 prices per side
+
+When the mean of the last 5 reads is at least 0.6 (`TTR_ENTER_IMBALANCE`) and
+the latest is at least 0.45 (`TTR_ENTER_LAST_MIN`) on the same side, it enters
+at once: **long on bid pressure, short on ask pressure**, strongest signal
+first. Shorts are RTH only; a short IB can't locate shares for doesn't fill and
+backs off like any unfilled entry. Size and stop are worked out when a symbol's
+turn starts, so the signal only needs a quote and the order. Requires a Level 2
+subscription (ArcaBook / TotalView). Sizes and stops follow the "stocks in
+play" research (Zarattini, Barbon & Aziz, SSRN 4729284): stops off each
+symbol's own volatility, positions off dollar risk.
+
+**The lean must be new** (`TTR_FRESH_LEAN_BELOW`, 0.25): a symbol fires only
+after its 5-read mean has been seen inside ±0.25 during its turn. A book that
+already leans when its turn starts is a state, not a fresh order-flow push:
+low-priced stocks in particular keep one side heavier for minutes. After a
+signal the symbol has to calm down again before the next one.
+
+**Sessions.** Any of RTH, EXT (pre-market 4:00–9:30 and after-hours
+16:00–20:00) and OVERNIGHT (20:00–4:00, routed to IB's `OVERNIGHT` venue,
+needs overnight permission), chosen per run: `TTR_SESSIONS=RTH,EXT` or the
+checkboxes in the dashboard's Start dialog. Default RTH only. New entries stop
+15 min, and positions are flattened 5 min, before the *enabled block* ends —
+the real close for RTH only (12:55 on a 13:00 early-close day), 20:00 for
+RTH+EXT, and positions held in a session that isn't enabled are closed.
+Outside RTH, IB stops are unreliable and overnight is limit-only, so:
+
+- entries are session-routed marketable limits at **half the dollar risk**
+  behind a **0.3% spread gate**, and volatility includes extended hours (longs
+  only: a short is never opened outside RTH, but one can be carried there);
+- protection is software-managed off the live bid (a short: the ask) every 5 s:
+  the stop, then from +0.5× stop a trail from the entry 1× stop behind the high
+  (widening in tiers) — the same shape as the RTH broker exits, but it can
+  slip on gaps;
+- at a session change into or out of RTH the protection hands over: broker
+  exits are cancelled and held in software at the same level, or a broker
+  stop goes back in at the software level.
+
+The signal has no trend, momentum, relative-volume, tape or index filter. What
+remains around it is risk control:
+
+- **Universe**: price ≥ $2 (`TTR_MIN_PRICE`); exchange-listed common stock /
+  ADR / REIT / ETF (`GET /market/contract/{symbol}`). ETFs, leveraged and inverse ones
+  included, are treated like any stock: the algo trades both sides, so an
+  inverse ETF is just another book. No OTC/pink listings, whose thin books gap
+  through stops. The guard runs before the ranking, so a name that can't be
+  traded never takes a top place.
+- **Open positions**: no cap. The $30 daily loss limit applies to live
+  accounts only: when the backend's `/health` reports `paper_trading` there is
+  none (an account whose mode can't be read counts as live). It counts
+  realized P&L only, so it doesn't limit open risk. It's read from today's
+  fills before each scan, so a restart can't reset it, and it includes manual
+  closes of the symbols this algo traded.
+- **Costs**: an entry is skipped when its round-trip fees exceed 40% of its risk
+  (`TTR_MAX_FEE_RISK`, at `TTR_FEE_PER_ORDER`, default $1), and half isn't sold
+  at the mini profit unless that sale earns back its own fee.
+- **Session changes**: no new entries in the last 5 min before any session
+  change, as well as 15 min before the enabled sessions end.
+- **No chasing**: a spread above 0.4% backs the symbol off for 5 min; an entry
+  that doesn't fill, for 15 min.
+
+These are re-checked when a signal fires, not just at the scan.
+
+Every closed trade appends a row to `logs/top_trade_rate_journal.csv` (kept
+across runs; when the columns change the old file is kept as `.bak-<timestamp>`): side (long / short), entry features (imbalance mean and last read, vol, spread,
+category), real exit price and commissions from
+`/orders/executions`, net P&L, the result in R, max favorable / adverse
+excursion in R (from 1-min bars plus the exit price, skipping the entry and
+exit minutes), hold time and exit reason (stop / breakeven-stop / trail / flip
+/ eod / session-end / flatten for Stop & flatten / manual when the last exit fill
+wasn't this algo's order). Daily P&L and the loss limit use these real, after-fee numbers. Use the
+journal to tune thresholds from data. Exits the algo makes itself wait up to
+3 seconds for their fills, so these numbers are real rather than estimates.
+
+Open trades are saved to `logs/top_trade_rate.open.json`. A trade that closes
+while the algo is stopped (a broker stop, or a manual close) is journaled on
+the next start with reason `closed_while_stopped`, and doesn't count toward
+that run's daily P&L. Without fills from today's executions its row is marked
+`pnl_source=approx`, with the exit time being when the close was noticed.
+
+Longs and shorts run the same exits, mirrored: for a short, "+0.5× stop" is
+price below the entry, "sold" is bought back, and the trail follows the low.
+Per position, all brackets are multiples of a vol-scaled stop width
+(1.5 × realized 30-min vol, clamped 0.8%–2.5%); shares = $12 risk / stop
+distance, capped at $1,500 notional:
+
+- **+0.5× stop — the trade can no longer lose**: the position is protected
+  from breakeven. By default IB does this itself: the entry bracket's stop is
+  an IB *adjustable stop* that IB converts at +0.5× stop into a trailing stop
+  starting at break-even **after all costs** (both commissions, half the
+  quoted spread at entry, 2 bp slippage; `app/core/costs.breakeven_stop`) and
+  trailing 1× stop width behind the high. When the costs reach past +0.5×
+  stop (a 1-share position), IB converts later, just past them. No
+  5-second polling delay and no cancel/replace window without a stop.
+  `TTR_NATIVE_EXITS=0` (or a partial entry fill, or a rejected stop) falls
+  back to the software ladder: ratchet to the same all-cost break-even,
+  graduate to a trail at +1× stop. A trail never sits worse than that
+  break-even once the price is past it (before that: never worse than the
+  entry).
+- **Scale-out (off by default)**: `SCALE_OUT_FRACTION = 0.5` also banks half
+  at +0.5× stop — a resting take-profit limit joining the stop's
+  reduce-on-fill OCA group once the entry fills (it can't be a bracket child:
+  TWS resizes those to the full quantity), or sold at the bid by the software
+  ladder. Backtests lost less without it: it halves the winners and its $1
+  order fee is a third of its gain at $12 risk.
+- **Further out**: the software widens the trail in stop-width tiers as it
+  runs (clamped 0.5%–4%), cancelling any still-resting take-profit first.
+- **Flip exit** (off by default; `TTR_FLIP_EXIT=1` turns it on): up to
+  `TTR_FLIP_LINES` (2) of the depth lines read the books of held positions,
+  those in profit first. The lean must be strong but needn't last as long as
+  an entry's: a 3-read mean against the position of at least 0.5
+  (`TTR_FLIP_IMBALANCE`) with the latest read at least 0.35
+  (`TTR_FLIP_LAST_MIN`). When it fires and closing at the far touch would
+  keep more than `TTR_FLIP_MIN_PROFIT` after both commissions, its exit orders
+  are cancelled and it is closed at once (journal reason `flip`).
+  Losing positions are left to their stops. It trades far more often for
+  small wins (average win about $2 against $8 without it), and each early
+  close frees the symbol for another entry and two more commissions. Over the
+  20 days of bars it roughly doubled the simulated loss at book edges of 0,
+  0.1 and 0.2, in both halves of the dates (-$1,764 vs -$1,021 at edge 0;
+  -$1,621 vs -$742 at 0.2), and requiring a $5 or $15 profit only got part of
+  that back. The one day of recorded books measures an edge near 0
+  (`python -m backtest edge`), so it is off until recordings show otherwise.
+  The lines it uses are taken from the scan.
+- **No time stop**: a position rides its stop / trail however long it takes,
+  until the end-of-day flatten.
+- **Short time stop (ST10, `TTR_SHORT_TIME_STOP`, default 600 s; 0 turns it
+  off):** a short that hasn't reached the break-even arm
+  (+0.5 x stop) within the limit is closed (journal reason `time`). Why: the
+  book lean shows no direction past ~10 min for either side, and shorts held
+  against the scanner names' up-drift ran into their stops (11-24/25: 1 win in
+  28 shorts). A 5-s replay of the rule on the real shorts: +$171 on 27 trades,
+  positive on each day, stable at 5-20 min; on longs it loses. Judged once on
+  the first 5 RTH days from 2026-11-30. 600 is the default ahead of that judge
+  (user 11-27); if ST10 fails it, the default goes back to 0 (off).
+- Cooldowns are asymmetric: 10 min after a losing exit (regime likely
+  turned), 5 min after a winner (trends that paid once often continue).
+  They are kept in memory, so a restart clears them.
+
+Flat by 15:55 ET.
+
+### `soxl_soxs_momentum_algo.py` — leveraged pair regime switch (all sessions)
+
+One momentum read on SOXL drives the pair: bullish → hold SOXL, bearish →
+hold SOXS, neutral → flat; one side at a time, ~$1,000 notional. Hysteresis
+(1.5% ROC to enter a regime, only 0.2% against to keep it), a 2-cycle signal
+confirm, and a 30-minute minimum hold stop it from churning the spread on
+noise. Backtests (60 days, RTH bars only): the old 0.6% / 10 min lost
+−$1,745 on 823 trades with $1,646 of fees; 1.5% / 30 min made +$155 on 153
+trades ($306 of fees). Split in halves it is +$15 in sample and −$241 out of
+sample (baseline −$564 / −$1,092): no proven edge, mostly less churn. The −3% software stop is exempt from the hold and works in every
+session. When SOXL's bars can't be read, are too few (04:00–04:27) or are more
+than 5 minutes old, the regime is unknown: nothing is opened or flipped, and a
+position stays until the stop or the next known signal. IB has no overnight
+1-minute bars, so no new trade is opened overnight. Outside RTH orders are session-configured limits (the overnight
+session routes to the `OVERNIGHT` venue and needs overnight trading
+permission).
+
+Disaster stop (off in the script; on at 6% in the dashboard's pinned `run_env`, `SOXL_DISASTER_STOP_PCT=0.06`): a
+GTC stop-limit resting at IB 6% under the entry, its limit 2% further down
+(`SOXL_DISASTER_LIMIT_PCT`). It covers the position while this process or the
+backend is down, 04:00-20:00 (IB ignores `outsideRth` on a plain stop, so it is
+a stop-limit; not the overnight session). It is cancelled, and the cancel
+confirmed, before every software exit; if the cancel doesn't land the algo
+doesn't sell (two sells could go out) and retries. A stop filled at IB starts
+the cooldown. After a restart the startup cancel clears the old one and the
+first cycle places a new one. Evidence (2026-11-25): replayed on
+2026-04..11 with real quotes, 6% fired on 0 of ~900 trades; a 5-hour outage's
+1st-percentile loss fell from -13..-20% to about -6%. One paper test: the
+stop-limit triggered 71 s after a trade at its trigger on a thin evening, and
+a fall through both prices leaves it unfilled. When the algo stops without
+flattening the stop stays at IB: cancel it before closing the position by
+hand, or it would sell shares that aren't held.
+
+### `opening_range_breakout_algo.py` — ORB (RTH, morning only)
+
+Builds each symbol's 9:30–9:45 opening range (`ORB_SYMBOLS`, default
+TSLA/NVDA/AMD/META/QQQ/SPY), then buys the first close above the range high
+confirmed by volume (≥1.2× the range's average bar volume). Sizing is from
+fixed dollar risk (default $15) with the stop at the range midpoint, capped
+at $1,500 notional. Ladder: break-even at +1R (after all costs: both
+commissions, the exit's half-spread and 2 bp, `app/core/costs.breakeven_stop`;
+it waits while the price hasn't cleared them), trailing (one R wide) at +2R.
+One attempt per symbol per day; entries end 11:30; flat by 15:55. Ranges
+outside 0.15%–3% are skipped (too tight = noise stops, too wide = news risk).
+The paper forward test runs 20 symbols; the dashboard's Start sets them
+(`run_env` in `algo_service.ALGOS`), the script's own default is still six.
+The $40 daily loss limit reads today's realized P&L from the fills (after
+fees, `utils.fills.realized_today`, so it survives a restart), keeping the
+lower of that and the run's own exit estimate while a commission report is
+still on its way. The exit log line is the estimate (last position price,
+before fees): on 2026-11-23 it said -$8.65 for a stop that really lost
+-$12.71.
+
+Scan universe (research option, off by default): `ORB_UNIVERSE_SCAN=SCAN_stVolumeVsAvg5min_DESC`
+(any IB scan code) replaces the fixed list with the scan's top
+`ORB_UNIVERSE_TOP` (20) at 09:46, filtered like the Scan Recorder (price >
+$5, average volume > 1M, market cap > $1B, common stock), on the
+"stocks in play" finding (Zarattini/Barbon/Aziz 2024). 09:46 so the live
+list and a backtest on the recorder's 09:45 snapshot agree. No entries until
+the list is in; a restart adopts every long the ledger says ORB owns.
+On a restart each adopted long keeps the stop or trail ORB already has working
+at IB (a trail first, else the highest stop; any other ORB exit stop on it is
+cancelled), and its price restores the ladder state: below the entry it is the
+initial stop (R), at or above it the break-even ratchet is done. Only a
+position with none gets a new stop, 1% under its average cost.
+Backtest it on recorded days (`--set UNIVERSE_SCAN=...`, bars from `fetch
+--scans`); its test is pre-registered in the research log and needs about 15
+recorded days.
+
+### `vwap_reversion_algo.py` — index-ETF mean reversion (RTH, midday)
+
+On `VWAP_SYMBOLS` (default SPY/QQQ): buys closes stretched ≥2σ below the
+running session VWAP when a fast RSI(5) confirms the dip is washed out, ~$1,000
+notional. Target VWAP−0.25σ, broker stop 2.5σ below entry, 60-minute time
+stop, 20-minute cooldown per symbol. Entries 10:00–15:00 only (skips the
+trendy open and close); flat by 15:55. A sigma floor skips sessions too quiet
+to pay the round-trip cost.
+
+### `gap_continuation_algo.py` — overnight-gap continuation (RTH, one pass a day)
+
+At 10:00 it reads the overnight gap (today's open vs the previous close, daily
+bars) of the TOP_TRADE_RATE scanner names (up to 50; or `GAP_SYMBOLS`) and
+enters the 5 largest (`GAP_TOP_N`) of at least 1% **in the gap's direction**:
+long the gap-ups, short the gap-downs (`GAP_SHORTS=0` for longs only). Names
+it cannot trade (spread above 0.3%, price under $5, no fill) are replaced by
+the next in the ranking, up to twice the target count. Each position is a
+fixed $1,500 (`GAP_NOTIONAL`) with a broker stop one 14-day ATR from entry,
+and everything is closed at 15:55. One entry pass a day: started after 10:30
+it does nothing until tomorrow.
+
+Scan universe (research option, off by default; the algo has no edge in its backtests):
+`GAP_UNIVERSE_SCANS=HIGH_OPEN_GAP,LOW_OPEN_GAP` (any IB scan codes) replaces
+the scanner names with the top `GAP_UNIVERSE_TOP` (20) of each scan,
+market-wide and filtered like the Scan Recorder's gap jobs (price > $5,
+average volume > 1M, market cap > $1B). The 10:00 pass sees the recorder's
+09:46 snapshot, so a backtest on the recordings (`backtest run
+gap_continuation --set UNIVERSE_SCANS=HIGH_OPEN_GAP,LOW_OPEN_GAP --scans-dir
+...`) trades the lists the live algo would have. If any listed scan fails (in a
+backtest: wasn't recorded that day) there is no universe and no trade; a scan
+that answered with no names is a real empty list. The algo's own daily-bar
+gap still ranks and gates the names. This is the pre-registered revival test
+of the algo on market-wide gappers (research log 2026-11-24 05:40),
+due once 15 days are recorded.
+
+The stop is a disaster stop, not trade management. Tighter stops and trails
+lost most of the edge in testing, and risk-based sizing made positions so
+small that the $1-per-order minimum commission ate it. So the loss on a
+stopped trade is about one ATR on $1,500 (roughly $40-$90 on these names),
+and a bad day is several of those at once: size `GAP_NOTIONAL` with that in
+mind.
+
+Evidence (20 sessions of 1-minute bars, 88 symbols, 2026-10-19..11-13, of
+which 17 are tradable after the ATR warm-up): the gap was the strongest of
+about 30 intraday signals scanned, and the backtest made +$905 after fees on
+85 trades (64% winners, profit factor 1.69, 12 of 17 days up, worst day
+-$308, max drawdown $500). It was positive in both halves of the sample and
+in 35 of 36 cells of a top-N x stop-width x shorts grid run on each half.
+That is still only 17 days from one market regime, on symbols picked because
+they are active *now*; treat it as a lead to verify on paper, not a proven
+edge. Shorts earned much less than longs here (+$145 vs +$760) and caused the
+worst day.
+
+### `etf_dual_momentum_algo.py` — dual-momentum rotation (position trading)
+
+Gary Antonacci's dual momentum (GEM) on the time-series momentum evidence of
+Moskowitz, Ooi & Pedersen (JFE 2012): hold the risk ETF (default SPY vs EFA)
+with the best 12-month return while that return beats T-bills (BIL), else
+rotate to the defensive ETF (IEF). One position (~$2,000), decided daily in
+the 15:40–15:55 window (first allocation happens immediately on startup when
+flat), a 1% hysteresis margin (`DM_MARGIN`) keeps near-ties from paying two
+spreads. The score is the mean return over `DM_LOOKBACKS` (sessions; default
+`42,126,252` = 2 / 6 / 12 months, the best tested so far; empty = the classic
+12-month return, with `DM_MARGIN=0.005`). In backtests of
+daily closes both `21,63,126` at 0.5% and `42,126,252` at 1% beat the 12-month
+rule on the pair traded here (Sharpe 0.54 → 0.61 / 0.68; 40 → 80 / 31 switches
+in 8 years), the first by trading about twice as often; **holding the first
+fund beats them in nearly every pair**.
+**No stop by design** — the absolute-momentum filter is the risk control, and
+holds span months. This algo holds through sessions; do not flatten it at the
+close.
+
+### `rsi_pullback_algo.py` — RSI(2) dip buying on index ETFs (multi-day)
+
+Larry Connors' short-term mean reversion (Connors & Alvarez 2008): in the
+15:50–15:57 window, each of `RSI_SYMBOLS` (default SPY, QQQ, IWM, XLK, EFA,
+EWA, EWC) trading above its 200-day average whose 2-day RSI (today's price as
+the last close) is under `RSI_ENTRY` (10) is bought for `RSI_NOTIONAL`
+($2,000) with a marketable limit; a holding is sold in the same window once
+the price is back above its 5-day average, or after `RSI_MAX_HOLD_DAYS` (10)
+sessions. **No stop by design** (entries are already down-moves); holds
+overnight, typically 2–4 sessions. Restart adopts its own positions (ledger),
+with the holding period restarted.
+
+Evidence (`python -m backtest run rsi_pullback --continuous`, the 7 ETFs,
+1-minute bars from 2025-11-19, $1/order):
+
+| Window | RSI<5 | RSI<10 (default) | RSI<15 |
+|---|---|---|---|
+| 2025-11-19..2026-03-31 (tune) | +$494 / 21 | +$559 / 36 | +$587 / 46 |
+| 2026-04-01..2026-09-30 (test) | +$482 / 19 | +$518 / 33 | +$615 / 55 |
+| 2026-10-01..2026-11-17 (holdout) | −$32 / 5 | −$36 / 9 (2 open, −$33) | — |
+
+A 5-session time exit and a 3-day exit average were positive in both halves
+too. But: the data is one rising year (SPY +15%), about a fifth of the profit
+is the market's drift while held, entering at the next open instead of the
+close halves it, the holdout lost, and on 20 unseen large caps the rule is
+roughly flat after drift. **Run it on paper only** until a longer history
+(several regimes) confirms it.
+
+### `pairs_stat_arb_algo.py` — market-neutral ETF pairs (multi-day)
+
+Gatev/Goetzmann/Rouwenhorst pairs trading (RFS 2006) with Avellaneda & Lee's
+z-scored hedged spread: per pair (default XLK:QQQ and EWA:EWC), a rolling
+90-day OLS beta of log prices defines the spread; |z| ≥ 2 opens long-cheap /
+short-rich at ~$1,000 per leg (equal dollars), and the trade closes on
+convergence (|z| ≤ 0.5), a structural-break stop (|z| ≥ 3.5), a −$60
+combined-leg dollar stop, or a 15-day time stop. A missed second leg is
+unwound immediately — the algo never sits one-legged, and a partial fill that leaves the legs
+more than 15% apart in dollars is trimmed back to equal dollars. **Needs a margin
+account that can short the B-side ETFs** (defaults are easy borrows). Holds
+ride overnight by design and are re-adopted on restart, keeping their entry time
+(`logs/pairs_stat_arb.entries.json`) so the 15-day time stop isn't restarted; a pair
+adopted without a saved time starts its clock at the adoption.
+
+Residual book (on by default, `PAIR_RESIDUAL=0` off): Avellaneda & Lee's
+stock-vs-sector-ETF s-score. Once a day in 15:50-15:57 (moved by early
+closes) each stock of `PAIR_RESIDUAL_UNIVERSE` (`ETF:S1|S2,...`; default 61
+large caps under XLF / XLE / XLV / XLY / XLP / XLU / XLB, free of the other
+paper algos' symbols) is fitted on its last 60 daily (adjusted) returns vs its
+ETF's: beta, cumulative residual X, AR(1) of X, usable only if it reverts
+within ~30 days; s = (X - m) / sigma_eq with today's quote mid as the close.
+|s| > `PAIR_RESIDUAL_ENTRY_S` (1.5) opens the stock against its residual
+(`PAIR_RESIDUAL_NOTIONAL`, $2,000), a long closes above s -0.5, a short below
++0.75, either on an unusable fit; each ETF hedge is -sum(beta x stock $) of
+the stocks held after the day's orders, re-sized past 5%. The book is the
+algo's owned positions, so a restart resumes it. Evidence
+(a local research run, not in the repo: 20 y daily, 90 names): the pre-registered tune pick
+(k 1.5, 2007-2016 net Sharpe +0.29, mostly 2008) FAILED its 2017-2025 judge
+(Sharpe -0.37, 4 of 9 years positive); on paper at the user's request. The residual book shorts large-cap stocks too.
+
+### `order_flow_imbalance_algo.py` — Level 2 microstructure scalper (RTH)
+
+Cont, Kukanov & Stoikov (2014): short-horizon price moves follow the
+imbalance between resting bid and ask depth. Polls `/market/depth` (top 5
+levels, geometrically down-weighted) every 2s on `OFI_SYMBOLS` (default SPY);
+a ~30s window of persistent buy imbalance plus a microprice leaning above mid
+opens a long scalp (~$5,000). Exits: +0.06% target, −0.05% software stop, an
+imbalance flip, a 5-minute time stop — plus a resting −0.3% broker stop as a
+disaster backstop. 40 trades/day cap, −$50 daily loss limit, flat by 15:50.
+**Requires an IBKR Level 2 depth subscription** (NYSE ArcaBook and/or Nasdaq
+TotalView; SMART depth aggregates whatever deep books the account has) —
+without one the depth endpoint errors and the algo idles. Scalp economics:
+the target must clear two commissions, so size `OFI_NOTIONAL` to your
+commission tier.
+
+### `option_regime_algo.py` — regime-driven defined-risk options (RTH, multi-week)
+
+Opens one option structure per underlying, chosen by the backend's regime
+playbook (`GET /options/regime/{symbol}`): the trend picks the side and the
+volatility rank picks whether to sell premium or buy it.
+
+| Regime | Rich premium | Fair | Cheap |
+|---|---|---|---|
+| Uptrend / strong uptrend | bull put credit spread | bull call debit spread | bull call spread / long call |
+| Range | iron condor | iron condor | (calendar: not traded) |
+| Range in a squeeze | iron condor | long strangle | long straddle |
+| Downtrend / strong downtrend | bear call credit spread | bear put debit spread | bear put spread / long put |
+
+- **Universe** `OPT_SYMBOLS` (default SPY, QQQ, IWM, GLD, TLT): liquid ETFs
+  with penny-wide option markets and no earnings gaps (the regime read can't
+  see an earnings date coming, so think twice before adding single stocks).
+- **Sizing by max loss.** Every structure has a known maximum loss; the
+  quantity is the units that fit `OPT_RISK_PER_TRADE` ($300). The
+  delta-picked strikes on a $600 ETF are $15 apart, so when one unit risks
+  more than the budget the spread is **narrowed** (the further
+  out-of-the-money leg moves toward the other; a condor's wings shrink
+  together) to the widest version that fits. A long option that doesn't fit
+  gives way to the playbook's next strategy.
+- **Entry gates**: RTH 10:00 until 30 min before the close; live market data
+  and live option quotes; no preview warnings (wide markets, estimated
+  greeks, near expiry); crossing cost (mid to natural) at most 15% of the
+  premium; reward:risk at least 0.20 for credit and 0.65 for debit spreads;
+  round-trip fees at most 15% of the profit target.
+- **Portfolio caps**: one trade per underlying, `OPT_MAX_OPEN` (4) trades,
+  `OPT_MAX_TOTAL_RISK` ($1,200) of summed max loss, `OPT_MAX_NEW_PER_DAY` (2),
+  no new trades after `OPT_DAILY_LOSS_LIMIT` ($300) of realized loss, no
+  re-entry on an underlying the day its trade closed, and never on an
+  underlying that has option positions the algo doesn't own.
+- **Execution**: all legs as ONE combo limit order, so a spread is never
+  half-filled into a naked leg. The limit starts 25% of the way from the mid
+  to the natural price; after 2 minutes unfilled it is cancelled and the
+  next attempt (30 minutes later, from fresh quotes) concedes 50%.
+- **Exits** (every minute, only on live quotes): profit target at 50% of max
+  profit (long options: +100% of the debit); stop at a loss of 50% of max
+  loss, confirmed on two consecutive marks; time exit `OPT_EXIT_DTE` (10)
+  days before expiry; regime flip (a bullish spread in a downtrend, a condor
+  in a strong trend). Closes send the reversed legs as one order and concede
+  more each retry (stops start halfway to the natural and go to it).
+- **State and recovery**: the algo keeps its own trade book,
+  `logs/option_regime.trades.json` (legs, quantity, entry, risk, working
+  order, today's counters), written on every change — a restart resumes
+  exactly where it stopped, including orders still working. Each cycle the
+  book is reconciled with the broker: a trade whose legs are gone (closed by
+  hand, exercised, expired) is dropped; fewer units held means fewer units
+  managed; a trade that lost a leg is unwound leg by leg, short legs first.
+  It does **not** use the share ownership ledger (that is keyed by stock
+  symbol), so its trades don't appear as "owned" on stock positions; find
+  them in the dashboard's Options → Positions tab and by the `algo ·
+  option_regime` source on orders and fills.
+- **Stop / flatten**: Stop leaves the positions open with **no broker-side
+  stop** (their loss is capped by the structure itself); nothing manages
+  targets, stops or the time exit until the algo runs again, so don't leave
+  it stopped into expiry week. Stop & flatten cancels working orders and
+  closes every trade at the natural price (regular hours only).
+- **Journal**: each closed trade appends to `logs/option_regime_journal.csv`
+  (strategy, legs, regime at entry, entry/exit net, P&L after estimated
+  fees, R multiple, days held, exit reason).
+- **Requirements**: options trading permission for spreads (IBKR level 2+;
+  long options only need level 1) and an options market-data subscription
+  (OPRA) — without live option quotes every entry is skipped.
+
+### `utils/book_recorder.py` — Level 2 recorder (RTH, no trading)
+
+Not a strategy: it places no orders and owns nothing. It saves the live book
+of the top-trade-rate names once a second (3 symbols at a time, rotating
+every 5 minutes) to `backend/backtest/data/book/<date>/<SYMBOL>.csv`, so that
+`python -m backtest edge` can measure whether book imbalance predicts the
+next move — the assumption (`sim.edge`) every top trade rate backtest rests
+on. See `backend/backtest/README.md`, "Measuring the real edge".
+
+It uses the account's 3 depth lines. Stop top trade rate and order flow
+imbalance while it records, or split the lines (`TTR_DEPTH_LINES=2`,
+`REC_DEPTH_LINES=1`). It pauses outside the regular session and while market
+data is not live. Settings: `REC_WATCH_SECONDS` (300), `REC_FOLLOW_SECONDS`
+(180), `REC_DEPTH_LINES` (3), `REC_SYMBOLS` (a fixed list instead of the
+scanner), `REC_DIR`.
+
+### `utils/quote_recorder.py` — quote recorder (every session, no trading)
+
+Not a strategy: it places no orders. Every 5 s it saves `/market/quote`
+(bid, ask, last, data type, live) for a few symbols to
+`backend/backtest/data/quotes/<date>/<SYMBOL>.csv`, around the clock, so
+`python -m backtest spreads` can check the simulator's spreads before and
+after the session and overnight, where they were never fitted. A row the
+backend couldn't fill is still written (`data_type` = `error`), so a gap
+reads as a gap. It holds one quote line per symbol. Settings: `QREC_SYMBOLS`
+(SOXL,SOXS,SPY,QQQ,TSLA,NVDA), `QREC_SECONDS` (5), `QREC_DIR`. Its
+recordings can't be re-fetched from IB: back them up.
+
+## When to turn algos on and off
+
+The algos gate themselves by session, so the simplest operation is to **leave
+them running continuously**: outside their windows they idle, and daily state
+(P&L limits, one-shots, cooldowns) resets on the next session.
+
+If you start/stop them manually:
+
+- **Turn on** before the session you care about — ideally a few minutes before
+  9:30 ET. ORB and VWAP rebuild their session state from historical bars, so a
+  late start mid-morning still works (ORB takes no entries after 11:30).
+- **Turn off** after the 15:55 flatten completes and the log confirms flat.
+  SOXL/SOXS, dual momentum, RSI pullback and pairs are the exceptions — they hold across
+  sessions by design; killing their process just pauses management until the
+  next start re-adopts the positions.
+- **Option regime** also holds for weeks: keep it running through the life of
+  its trades (see its section) — it is the only thing watching their targets,
+  stops and expiry.
+- **Do not kill an algo while it holds positions.** The broker-side stop
+  survives, but the software management (breakeven/trailing ratchets, time
+  stops, the 15:55 flatten) dies with the process — and protective stops are
+  DAY orders, so an abandoned position goes into the close with an expiring
+  stop. Flatten that algo's symbols first (`POST /positions/close/{symbol}`)
+  and cancel its stops. Avoid `close-all` / the frontend's exit-all while other
+  algos run: it also liquidates their holdings (e.g. the dual-momentum ETF,
+  open pairs) and leaves their resting stops live against flat positions.
+- **Holidays** are handled: the shared session calendar
+  (`app/core/market_calendar.py`, re-exported by `utils`) treats NYSE
+  holidays as CLOSED, so the RTH algos idle. The holiday / early-close tables
+  are hardcoded through 2027 — extend them each year.
+- **Early-close days** (day after Thanksgiving, Christmas Eve): the calendar
+  ends RTH at 13:00 ET, so the algos stop managing positions then — but their
+  15:55 flatten never fires. Don't run the RTH algos those days, or flatten
+  manually before ~12:55.
+- Days with a scheduled open shock (CPI, FOMC) are reasonable manual skips
+  for ORB — the opening range on those days is news, not structure.
+
+## Environment variables
+
+| Variable              | Default                     | Used by       |
+|-----------------------|-----------------------------|---------------|
+| `BACKEND_URL`         | `http://localhost:8000`     | all           |
+| `ORB_SYMBOLS`         | `TSLA,NVDA,AMD,META,QQQ,SPY`| ORB           |
+| `ORB_UNIVERSE_SCAN`   | empty (use `ORB_SYMBOLS`)   | ORB           |
+| `ORB_UNIVERSE_TOP`    | `20`                        | ORB           |
+| `VWAP_SYMBOLS`        | `SPY,QQQ`                   | VWAP          |
+| `GAP_SYMBOLS`         | empty (the scanner's names) | gap continuation |
+| `GAP_TOP_N`           | `5` (positions a day)       | gap continuation |
+| `GAP_EXCLUDE`         | empty (never trade these)   | gap continuation |
+| `TTR_EXCLUDE`         | empty (never trade these)   | top trade rate |
+| `GAP_UNIVERSE_SCANS`  | empty (scanner / `GAP_SYMBOLS`) | gap continuation |
+| `GAP_UNIVERSE_TOP`    | `20` (names per scan)       | gap continuation |
+| `GAP_NOTIONAL`        | `1500` ($ per position)     | gap continuation |
+| `GAP_SHORTS`          | `1` (`0`: longs only)       | gap continuation |
+| `DM_RISK_SYMBOLS`     | `SPY,EFA`                   | dual momentum |
+| `DM_DEFENSIVE_SYMBOL` | `IEF`                       | dual momentum |
+| `DM_CASH_PROXY`       | `BIL`                       | dual momentum |
+| `DM_NOTIONAL`         | `2000`                      | dual momentum |
+| `DM_LOOKBACKS`        | `42,126,252` (sessions; empty = 12-month return) | dual momentum |
+| `DM_MARGIN`           | `0.01` (score edge to switch) | dual momentum |
+| `RSI_SYMBOLS`         | `SPY,QQQ,IWM,XLK,EFA,EWA,EWC` | RSI pullback |
+| `RSI_ENTRY`           | `10` (RSI2 below this buys) | RSI pullback  |
+| `RSI_NOTIONAL`        | `2000` ($ per position)     | RSI pullback  |
+| `RSI_MAX_HOLD_DAYS`   | `10` (sessions)             | RSI pullback  |
+| `PAIR_SYMBOLS`        | `XLK:QQQ,EWA:EWC`           | pairs         |
+| `PAIR_NOTIONAL`       | `1000` (per leg)            | pairs         |
+| `OFI_SYMBOLS`         | `SPY`                       | order flow    |
+| `OFI_NOTIONAL`        | `5000`                      | order flow    |
+| `TTR_NATIVE_EXITS`    | `1` (`0`: software ladder)  | top trade rate|
+| `TTR_ENTER_IMBALANCE` | `0.6`                       | top trade rate|
+| `TTR_ENTER_LAST_MIN`  | `0.45`                      | top trade rate|
+| `TTR_DEPTH_LINES`     | `3`                         | top trade rate|
+| `TTR_SESSIONS`        | `RTH` (any of `RTH,EXT,OVERNIGHT`) | top trade rate|
+| `TTR_RISK_PER_TRADE`  | `12` ($ lost at the stop)   | top trade rate|
+| `TTR_MAX_NOTIONAL`    | `1500`                      | top trade rate|
+| `TTR_DAILY_LOSS_LIMIT`| `-30` (live accounts only)  | top trade rate|
+| `TTR_FLIP_EXIT`       | `0` (`1`: on)               | top trade rate|
+| `TTR_FLIP_IMBALANCE`  | `0.5` (3-read mean against) | top trade rate|
+| `TTR_FLIP_LAST_MIN`   | `0.35`                      | top trade rate|
+| `TTR_FLIP_LINES`      | `2` (depth lines for held positions) | top trade rate|
+| `TTR_FLIP_MIN_PROFIT` | `0` ($ kept after fees)     | top trade rate|
+| `TTR_RECORD_BOOKS`    | `0` (`1`: save every book read to `backtest/data/book_ttr/`; the dashboard's Start sets it) | top trade rate|
+| `TTR_MIN_PRICE`       | `2`                         | top trade rate|
+| `TTR_RANK`            | `1` (`0`: plain rotation)   | top trade rate|
+| `TTR_RANK_TOP`        | `6` (names that get depth)  | top trade rate|
+| `TTR_TURN_SECONDS`    | `180` (depth turn)          | top trade rate|
+| `TTR_FRESH_LEAN_BELOW`| `0.25` (`0`: off)           | top trade rate|
+| `OPT_SYMBOLS`         | `SPY,QQQ,IWM,GLD,TLT`       | option regime |
+| `OPT_RISK_PER_TRADE`  | `300` (max loss per trade)  | option regime |
+| `OPT_MAX_TOTAL_RISK`  | `1200` (summed max loss)    | option regime |
+| `OPT_MAX_OPEN`        | `4`                         | option regime |
+| `OPT_MAX_NEW_PER_DAY` | `2`                         | option regime |
+| `OPT_MAX_CONTRACTS`   | `5` (units per trade)       | option regime |
+| `OPT_DAILY_LOSS_LIMIT`| `300`                       | option regime |
+| `OPT_EXIT_DTE`        | `10`                        | option regime |
+| `OPT_STRATEGIES`      | verticals, iron condor, long options | option regime |
+
+Strategy parameters (thresholds, sizes, windows) are constants at the top of
+each algo file, documented inline.
+
+## Testing
+
+Strategy behavior is covered by `backend/tests/test_algos.py`, which drives
+the real cycle/monitor code against a mocked backend (`MockBroker` in
+`conftest.py`) — entries, gates, ratchets, graduations, and exit accounting
+all round-trip without IBKR:
+
+The option-regime algo is tested end to end instead
+(`backend/tests/test_option_regime.py`): the algo drives the real FastAPI
+app in-process, whose real options routes and service run over a fake IB
+that quotes options off Black-Scholes, fills (or rests) orders and keeps
+positions.
+
+```bash
+pytest
+```
+
+## Discord notifier (`utils/discord_notifier.py`, dashboard card "Discord Notifier")
+
+Places no orders. Posts to a private Discord server through incoming webhooks
+read from the repo-root `.env` (git-ignored, never logged):
+
+- `DISCORD_WEBHOOK_FILLS`: every new fill (time, algo, entry / exit, side,
+  shares, symbol, price, order type when the backend still knows the order,
+  fee, IB's realized P&L on a closing fill), batched per 5-s poll. Each execId
+  is posted once (`logs/discord_notifier.state.json`); the first run marks the
+  day's earlier fills as seen.
+- `DISCORD_WEBHOOK_HIGHLIGHTS`: hourly (`DN_HIGHLIGHT_HOURS`, default 4,21 =
+  04:00-20:59 ET) on trading days: health; today's closed trades and net per
+  algo the scorecard's way (`scorecard.build` on the saved + live fills: by
+  algo tag, `excluded.json` test fills left out, early-saved-day lots dropped);
+  open positions with owner and stop status; fills this hour; what needs you.
+- `DISCORD_WEBHOOK_ALERTS`: at once, then every `DN_REALERT_MINUTES` (30)
+  while it lasts: backend / TWS / IB server down; data not live in a session;
+  an owned position whose stops don't cover it exactly once where a stop is
+  expected; an algo that stopped; new error lines in an algo's run log; a data
+  recorder that should be recording but has gone quiet.
+- `DISCORD_WEBHOOK_CLAUDE`: never posted by the loop; `python
+  backend/algo/utils/discord_notifier.py note "text"` posts one status note
+  (the research loop's updates).
+
+Robustness: a failed post pauses that channel (10 s doubling to 5 min) and
+nothing is lost meanwhile: unsent fills stay unsent, an alert stays pending, a
+highlight stays due for the rest of its hour. A channel without a webhook is
+skipped; the account number is never posted; mentions are disabled; messages
+are chunked under Discord's 2000 characters and 429 answers wait `retry_after`.
+
+## Private algos
+
+Algos you don't want published live in `backend/algo/private/`, which is
+git-ignored (it never reaches a commit or a clone). Put the scripts there plus
+a `registry.json`: a list of entries shaped like the ones in
+`algo_service.ALGOS`, where `script` is a file name inside that folder:
+
+```json
+[{"key": "my_edge", "title": "My Edge", "script": "my_edge_algo.py",
+  "stage": "paper", "style": "Intraday", "summary": "...", "sessions": ["RTH"],
+  "run_env": {"MY_SYMBOLS": "XYZ"}}]
+```
+
+They then appear on the dashboard like any algo (Start / Stop / Stop &
+flatten, logs, ownership ledger). The backend reads the registry at start-up,
+so restart it after editing; a key that a shipped algo already uses, or an
+unreadable file, is skipped. A script needs the shared helpers on its path:
+start it with
+
+```python
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from utils import BackendClient, run_algo  # noqa: E402
+```
+
+Back the folder up yourself (for example a private repo): git won't.

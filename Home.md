@@ -1,1 +1,186 @@
-Welcome to the ibclient wiki!
+> Synced from [`README.md`](https://github.com/kevincong/ibclient/blob/main/README.md). Edit it there, not here.
+
+<div align="center">
+
+# ibclient
+
+**An algorithmic trading research platform for Interactive Brokers.**
+A FastAPI backend that owns the one IBKR session, a React trading desk, eleven
+paper-traded algos, a backtester that runs the same algo code on simulated time, and an
+MCP server so Claude can look at and operate the account.
+
+[![CI](https://github.com/kevincong/ibclient/actions/workflows/ci.yml/badge.svg)](https://github.com/kevincong/ibclient/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![Python 3.14](https://img.shields.io/badge/python-3.14-3776AB?logo=python&logoColor=white)
+![Node 22 | 24 | 26](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026-339933?logo=node.js&logoColor=white)
+![React 19](https://img.shields.io/badge/react-19-61DAFB?logo=react&logoColor=black)
+![IBKR](https://img.shields.io/badge/broker-Interactive%20Brokers-D81222)
+
+[Quick start](#quick-start) ·
+[Setup guide](Setup) ·
+[Algos](#the-algos) ·
+[Runbook](Runbook) ·
+[API](API) ·
+[Backtester](Backtester) ·
+[Dashboard](Dashboard)
+
+</div>
+
+> [!WARNING]
+> **Research software, provided as is, with no warranty. Not financial advice.** Trading can
+> lose more than you put in. The bundled algos are experiments and none of them has a proven
+> edge: their own verdicts, below, say so. **Run everything on an IBKR *paper* account first,
+> for weeks.** Moving to live trading is your decision and nothing here does it for you.
+
+## What it is
+
+```mermaid
+flowchart LR
+    UI["React dashboard<br/>:5173"] -- HTTP --> API
+    ALGOS["Trading algos<br/>separate processes"] -- HTTP --> API
+    API["FastAPI backend :8000<br/>holds the ONE IBKR session<br/>risk state, order tags, stops"] -- ib_async --> TWS["TWS / IB Gateway<br/>7497 paper · 7496 live"]
+    MCP["MCP server<br/>Claude app / Claude Code"] -- "own session<br/>client id 101-110" --> TWS
+    ALGOS -.-> BT["Backtester<br/>same algo code,<br/>simulated backend and time"]
+```
+
+The design rule: **only the backend talks to IBKR**. The dashboard and the algos are HTTP
+clients, which avoids TWS session conflicts and keeps risk state in one place. An algo only
+manages the positions it opened (every order carries an `orderRef` tag and a per-algo
+ownership ledger), so a position you place by hand is never touched by an algo.
+
+## Highlights
+
+| | |
+|---|---|
+| **Orders** | Market, limit, stop / stop-limit, trailing, **bracket** (IB adjustable stops, OCA), quick orders, safe closes (resting exits cancelled first, whole shares), kill switches |
+| **Market data** | Live quotes with a delayed / frozen flag, history (incl. adjusted and BID/ASK bars), **Level 2 depth**, order flow (Lee-Ready), relative volume, news, any of IB's 242 scanners |
+| **Options** | Chains and greeks, a trend × volatility **regime classifier** that recommends a strategy, previews with max loss / breakevens / probability of profit, one-order combo placement, closes and rolls, a guard against uncovered short calls |
+| **Algos** | Eleven strategies with ownership ledgers, protective stops at the broker, data-feed guards, per-algo start / stop / flatten |
+| **Backtester** | Runs the **unmodified algos** against a simulated backend on simulated time (about a second per trading day), with real spreads, a modelled order book, IBKR commissions and a paper scorecard |
+| **Dashboard** | KPIs, scanner, chart, risk-sized order ticket, options panel with payoff diagram, positions with stop coverage, algo monitor with live logs, backtest and scorecard panels |
+| **Claude** | MCP server with orders, options, `get_status`; drive a session from your phone with Remote Control; an optional hourly research loop |
+| **Discord** | Fills, an hourly summary and alerts (disconnects, missing stops, errors) on your phone |
+| **Tests** | A large pytest suite that runs **without IBKR** (mocked backend, in-process ASGI), plus CI on every PR |
+
+## The algos
+
+Honesty first: these exist to test ideas and the platform, not to make money. Each one
+carries a lifecycle stage and a one-line verdict from its own backtests, shown on its
+dashboard card. None has passed the bar for more than paper trading.
+
+| Algo | Style | Horizon | Verdict from its own tests |
+|---|---|---|---|
+| `top_trade_rate` | Order book | Intraday | Entries on Level 2 imbalance; the measured edge (~0.03) is smaller than the spread cost |
+| `orb` | Opening-range breakout | Intraday | Kept on paper to compare real fills with the simulator; lost in every backtest period |
+| `vwap_reversion` | Mean reversion | Intraday | Lost in both halves of the 2025-26 backtest |
+| `gap_continuation` | Momentum | Intraday | No edge in any of four universes |
+| `order_flow_imbalance` | Microstructure | Scalp | Gross about zero against ~$2 of fees a trade |
+| `news_sentiment` | Event-driven | Intraday | No edge on six months of IB headlines |
+| `soxl_soxs` | Regime switch | Intraday | Every out-of-sample cell lost money |
+| `etf_dual_momentum` | Trend following | Multi-month | +79% vs +186% for holding SPY (2017-26 replay) |
+| `rsi_pullback` | Mean reversion | Multi-day | Failed its holdout |
+| `pairs_stat_arb` | Market neutral | Multi-day | Lost on ETF and stock pairs |
+| `option_regime` | Defined-risk options | Multi-week | Untested: the backtester has no option history |
+
+Plus four non-trading tools (Book, Quote and Scan recorders for research data, and the
+Discord notifier). Strategy details, risk rules and when to turn each on or off:
+[backend/algo/README.md](Algos). You can add your own without publishing
+them: see [Private algos](Algos#private-algos).
+
+## Quick start
+
+You need an IBKR **paper** account with TWS (or IB Gateway) running and the API enabled; the
+[setup guide](Setup) walks through the account, data subscriptions and every TWS
+setting. Then:
+
+```bash
+git clone https://github.com/kevincong/ibclient.git && cd ibclient
+python3.14 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+(cd frontend && npm install)
+
+./start.sh start                # backend :8000 + dashboard :5173 (logs in logs/)
+curl -s localhost:8000/health   # expect "status":"healthy", "mode":"paper_trading", a DU… account
+```
+
+Open <http://localhost:5173>, size a small bracket order on a liquid symbol during regular
+hours, and watch it fill. Interactive API docs are at <http://localhost:8000/docs>.
+
+## Safety by design
+
+- **Paper by default.** `backend/config.json` ships on the paper port; every runbook command
+  starts by checking `/health` reports `paper_trading` and a `DU…` account.
+- **Stops live at the broker.** The entry algos use IB brackets, so the protective stop exists
+  the instant the entry fills; the dashboard flags any position without one.
+- **Algos pause when data isn't live** (for example when the IBKR mobile app is logged in on
+  the same username) and never act on delayed prices.
+- **Ownership.** Algo orders are tagged `algo:<name>`, manual ones `manual:*`; cancel and close
+  only touch what the caller owns.
+- **Kill switches.** Cancel-all and flatten-all on the dashboard and as API calls.
+- **No credentials.** You log in to TWS yourself; the project never sees your password.
+
+## Documentation
+
+| | |
+|---|---|
+| [docs/setup.md](Setup) | Full setup: IBKR account, market data, TWS settings, install, first order, Discord, Claude, Docker, troubleshooting |
+| [docs/runbook.md](Runbook) | Day-to-day commands: checks, start / stop, deploy, after the close, backtests, working from a second machine |
+| [docs/api.md](API) | The REST API |
+| [backend/algo/README.md](Algos) | Every algo: rules, risk, operations, private algos |
+| [backend/backtest/README.md](Backtester) | The backtester, its data and what it models |
+| [frontend/README.md](Dashboard) | The dashboard |
+| [CLAUDE.md](Architecture) | Architecture notes and conventions for working on the code (also read by Claude Code) |
+| [CONTRIBUTING.md](Contributing) · [SECURITY.md](https://github.com/kevincong/ibclient/blob/main/SECURITY.md) · [Code of conduct](https://github.com/kevincong/ibclient/blob/main/CODE_OF_CONDUCT.md) | How to contribute, how to report a vulnerability, community rules |
+
+The same pages are mirrored to the repository's **Wiki** tab on every push to `main`
+(`scripts/sync_wiki.py`); edit the files in the repo, not the wiki.
+
+## Repository layout
+
+```
+backend/
+  app/                FastAPI app: api/ (thin routes), core/ (IB session, market data, math),
+                      models/ (request models), services/ (business logic)
+  algo/               the trading algos (HTTP clients) + utils/ (client, ledger, runtime,
+                      recorders, Discord notifier); private/ is git-ignored, for your own
+  backtest/           the backtester: simulated backend, clock, broker, data fetch, reports
+  tests/              pytest suite (no IBKR needed)
+  main.py             API entry point          mcp_server.py   MCP server for Claude
+  config.json         IBKR connection settings
+frontend/             React 19 + Vite + Tailwind dashboard
+docs/                 setup guide, runbook, API reference
+scripts/              after-close data routine, P&L cross-check
+start.sh              start | stop | restart | deploy | remote
+Dockerfile            the backend API only (see docs/setup.md)
+```
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest                              # no IBKR needed
+ruff check backend && ruff format --check backend
+cd frontend && npm run lint && npm run build
+```
+
+New algo code must read time through `utils.now_ny()` / `clock.monotonic()` and sleep through
+`asyncio.sleep`, never `time.time()` or `datetime.now()`, so it backtests unchanged. Read
+[CLAUDE.md](Architecture) for the conventions before changing order or risk code.
+
+## Going live
+
+Nothing here flips to live trading by itself. Going live means changing `IB_MODE` and the port
+yourself and logging TWS in to a live account. Before you do: run each algo you intend to use
+on paper for a long stretch, compare its real fills and fees with its backtest expectation
+(the dashboard scorecard does this), start with the smallest size, and keep the kill switches
+in reach. You are responsible for what runs on your account.
+
+## Support
+
+If this saved you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/kevincong). It is a thank-you,
+not a purchase: support isn't promised and nothing here is a trading service.
+
+## License
+
+[MIT](https://github.com/kevincong/ibclient/blob/main/LICENSE). The software is provided "as is", without warranty of any kind. Nothing here
+is investment advice.

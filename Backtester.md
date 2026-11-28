@@ -1,0 +1,601 @@
+> Synced from [`backend/backtest/README.md`](https://github.com/kevincong/ibclient/blob/main/backend/backtest/README.md). Edit it there, not here.
+
+# Backtesting
+
+Runs the **unmodified algo code** against a simulated backend on simulated
+time. The algos are HTTP clients of the backend, so the backtester only
+replaces what is on the other end of `BackendClient`: quotes, depth, history,
+the scanner, positions, orders and executions. A trading day replays in about
+a second.
+
+```bash
+cd backend
+
+# 1. Get bars (needs the backend running and connected to TWS)
+python -m backtest fetch --scanner --days 20            # today's scanner names
+python -m backtest fetch --symbols SPY,QQQ,NVDA --days 20
+python -m backtest info
+# `fetch` pages back 5 trading days a request. IB sometimes answers a page with
+# nothing (a timeout, an end on a holiday): the page is asked again twice, then
+# its end steps back a week (up to 3 times) before the symbol is given up, and
+# each step is printed. Still check `info`'s first dates after a long fetch.
+
+# 2. One backtest
+python -m backtest run top_trade_rate
+python -m backtest run top_trade_rate --from 2026-11-02 --to 2026-11-13 \
+    --set STOP_VOL_MULT=2.0 --set sim.edge=0.2
+
+# 3. A parameter grid, ranked by net P&L
+python -m backtest sweep top_trade_rate \
+    --grid STOP_VOL_MULT=1.0,1.5,2.0,2.5 --grid BREAKEVEN_FRACTION=0.4,0.5,0.7 \
+    --grid sim.edge=0,0.1,0.2
+```
+
+No IB at hand? `python -m backtest gen --symbols AAA,BBB,CCC --days 5` writes
+made-up bars so the commands above can be tried (not for tuning anything).
+
+Results go to `backtest/results/<run>/`: `summary.json`, `trades.csv` (the
+broker's round trips), `journal.csv` (the algo's own trade journal — for top
+trade rate: R multiple, MFE/MAE, entry imbalance) and each day's `algo.log`.
+A sweep writes `sweep.csv` / `sweep.json`. Data lives in `backtest/data/`.
+Both folders are git-ignored.
+
+The dashboard's **Backtests** panel shows these folders (stats, equity curve,
+daily P&L, breakdowns, each trade on its bars; sweeps as a ranked table) and
+can start a run or a sweep itself: it launches this same command with
+`--out`, and adds `meta.json` (what was asked) and `console.log` to the
+folder. API: `/backtests/*` (`app/services/backtest_service.py`).
+
+## What is real and what is modelled
+
+| Layer | Source |
+|---|---|
+| 1-minute bars: open, high, low, close, volume | **Real** (IB history via the backend) |
+| Per-second last price, bid and ask | **Modelled**: a path through each bar that starts at its open, touches its high and low and ends at its close; spread = `spread_bps` + `spread_vol_k` x the bar's range + `spread_liq_k` x √($1M / the day's dollar volume per minute) (fitted to real NBBO quotes); the quote holds still while the last price stays near its middle (`quote_hold` scales how near, for names that aren't tick-constrained) |
+| Quoted spread per minute | **Real** where `data/1min_bidask/` has the minute (`fetch --quotes`: IB's average bid and ask), else the model above |
+| Level 2 book | **Modelled**: levels a tick apart, sized off the day's volume, skewed by an imbalance process |
+| Top-trade-rate screener | **Real**, minute by minute, on days with a `TOP_TRADE_RATE` recording (Scan Recorder); else a **stand-in**: the day's symbols ranked by dollar volume over the last 5 minutes (the run prints a warning) |
+
+The book is the weak link, and one number decides how much it is worth:
+**`sim.edge`**, the assumed correlation between book imbalance and the price
+move over the next `sim.edge_horizon` seconds (default 0.1 over 60 s). Bars
+cannot tell us this. So:
+
+- **Trust** what plays out against real prices: stop width, trailing and
+  take-profit levels, time stops, sizing, fees, cooldowns, position caps,
+  session rules. These are tuned against real paths (at 1-minute fidelity).
+- **Don't trust** entry-threshold tuning for the book-driven algos (top trade
+  rate's `ENTER_IMBALANCE`, order flow imbalance) beyond "how does it behave
+  if the book has this much edge". Always sweep `sim.edge` (include 0, where
+  entries are effectively random) and prefer settings that hold up across it.
+- Anything that depends on moves *inside* a minute (a stop a few cents away,
+  a scalp target) is exposed to the modelled path, not the real one.
+
+- The spread model is only a stand-in: against 40 days of real quotes
+  (10 symbols) it was off by more than 25% in 23 of 30 symbol-windows: 4x too
+  wide on SPY / QQQ in regular hours, 2-10x too narrow on most stocks outside
+  them. Fetch with `--quotes` (`--set sim.real_spreads=0` goes back to the
+  model; `sim.spread_bps` adds to the real spread as a stress).
+- One run is one random path. SOXL/SOXS over 20 days came out between -$232 and
+  -$751 on three `sim.seed` values alone: compare settings over several seeds.
+
+On a recorded day the simulator serves the latest list known at that second;
+none in the last 2.5 minutes (recorder or IB down) is an empty list, never an
+old one, and names without bars are left out (the run prints how many had
+bars). Fetch them after the close: `fetch --scans DAY --scan-codes
+TOP_TRADE_RATE --ext --quotes --data backtest/data/ttr_dyn`.
+
+Elsewhere the scanner universe is whatever symbols you fetched. Fetching today's active
+names and backtesting them over past weeks selects names that are hot *now*.
+`fetch --scanner` saves that day's real scanner list
+(`data/scanner/<date>.json`), and a backtest of that day uses it — run it
+daily (e.g. from cron while the backend is up) to build an honest universe.
+The book recorder (below) also adds every top-trade-rate name it sees during
+the session to that file, so each recorded day gets its real universe.
+
+### Split-adjusted history
+
+IB adjusts past bars for every later split. A fund that has reverse-split since
+reads at many times the price it traded at (SOXS in 2024-25: $626-$10,594
+instead of $3-$53), so whole-share sizes, per-share fees and tick-sized spreads
+are wrong. Put the splits in the data folder's `splits.json` (ex-date, new
+shares per old share):
+
+```json
+{"SOXS": [["2026-03-05", 0.05], ["2026-07-15", 0.1]]}
+```
+
+Splits after a symbol's last 1-minute bar are undone by one constant factor on
+all its bars (daily ones too; volume by the inverse). A split inside the data
+stays adjusted. The CSVs always keep IB's prices. Nothing fetches split dates:
+take them from the issuer's notice, and check the result against a price you
+know. Every run prints the gross P&L and the fees in bp of notional, and warns
+when a symbol's median trade is under 5 shares.
+
+## Overrides
+
+`--set` (one value) and `--grid` (comma-separated values) take three kinds of
+name:
+
+| Form | Meaning | Example |
+|---|---|---|
+| `NAME=value` | a constant of the algo module | `STOP_VOL_MULT=2.0`, `TRAIL_TIERS=[(1.0,0.5),(2.0,1.0)]` |
+| `sim.NAME=value` | a simulation parameter (`synth.SimParams`) | `sim.edge=0.2`, `sim.latency=1.0` |
+| `env.NAME=value` | an environment variable read when the algo module is imported | `env.TTR_SESSIONS=RTH,EXT` |
+
+An unknown constant is an error (with a "did you mean"). Constants computed
+from other constants at import time don't follow an override; set them too.
+
+Simulation parameters:
+
+| Name | Default | |
+|---|---|---|
+| `seed` | 1 | everything is deterministic per seed |
+| `edge`, `edge_horizon` | 0.1, 60 | see above |
+| `imb_sigma`, `imb_rho` | 0.25, 0.85 | spread of the imbalance and per-second persistence of its fast noise |
+| `imb_slow`, `imb_slow_rho` | 0.15, 0.9999 | share of the noise that is a slow, standing lean, and its per-second persistence |
+| `imb_tick_bps` | 6 | a stock is fully "tick-constrained" when its tick is this many bps of its price; the `*_tick` values below apply in proportion |
+| `imb_rho_tick`, `imb_slow_tick`, `level_noise_tick` | 0.93, 0.6, 0.15 | for tick-constrained stocks: smoother fast noise, this much more standing lean, less per-level size noise |
+| `quote_hold` | 1.0 | how far the last may wander from the standing quote's middle before it re-centres, x max(half a tick, a quarter of the spread); unconstrained names only (1.0 fits penny-wide names; calibrate 11-23/24 prefers 0.25: mid moves in 50% of seconds vs 47% real, 26% at 1.0) |
+| `path_wiggle` | 0.1 | amplitude of the per-second path's wiggle between a bar's open, high, low and close, x the bar's range, for names that aren't tick-constrained (those keep 0.1); the path stays inside the bar |
+| `level_noise`, `depth_scale` | 0.25, 1.0 | per-level size noise; multiplies all sizes |
+| `spread_bps`, `spread_vol_k`, `spread_liq_k` | 0, 0.10, 3.0 | quoted spread model, fitted 2026-11-17 to 10,578 real quotes on 296 symbols (median 6.6 bps vs 7.2 real; the old 1.5 + 0.05 x range gave 3.9). `sim.spread_bps=1.5 sim.spread_vol_k=0.05 sim.spread_liq_k=0` reproduces the old model |
+| `latency` | 0.3 | seconds from an order request to its arrival |
+| `passive_fill` | `through` | resting limits fill when the touch crosses them; `touch`: when the last price reaches them (optimistic) |
+| `fee_per_share`, `fee_min`, `fee_max_pct` | 0.005, 1.0, 0.01 | IBKR Pro fixed commissions, per order |
+| `portfolio_refresh` | 60 | seconds between `/positions/` price updates (IB's portfolio prices lag; top trade rate manages exits off them) |
+
+## Order simulation
+
+Orders are evaluated once per simulated second (`broker.py`):
+
+- A limit takes liquidity from the book on arrival, level by level up to its
+  price; the rest rests and fills at its limit once the touch crosses it.
+- Stops and trailing stops trigger on the last price, then fill as market
+  orders against the book. IB's adjustable stop (`stop_adjust_*`) moves the
+  stop or converts it to a $-trail at the trigger.
+- Bracket children go live when the parent fills; OCA groups cancel (type 1)
+  or reduce (types 2/3) the others on a fill.
+- Orders without `outside_rth` work only in the regular session; DAY orders
+  are cancelled when the date changes; `wait_fill` waits up to 20 s.
+- Request bodies are validated with the backend's own pydantic models.
+
+Not modelled: queue position, market impact beyond the visible levels, short
+availability and borrow fees, margin, IB rejections, regulatory fees, halts.
+
+## Algos
+
+| Key | Runs as | Data needed |
+|---|---|---|
+| `top_trade_rate`, `orb`, `vwap_reversion`, `gap_continuation`, `order_flow_imbalance` | one run per day, in parallel | 1-minute RTH bars (`gap_continuation` reads the previous days for its gap and ATR) |
+| `soxl_soxs` | one continuous run | `fetch --ext` (it trades extended hours) and `--hours 04:00-20:00` |
+| `pairs_stat_arb`, `etf_dual_momentum`, `rsi_pullback` | one continuous run | 1-minute bars plus `fetch --daily "2 Y"` for their lookbacks |
+
+Daily bars are IB TRADES bars, which leave dividends out (a T-bill ETF such
+as BIL looks flat, so a "beat T-bills" hurdle becomes "beat 0%"). `fetch
+--daily ... --adjusted` saves dividend-adjusted bars instead (total return;
+`/market/history?adjusted=true`). Keep them in their own `--data` folder: the
+simulator serves whatever daily bars the folder holds, and intraday fills still
+use the unadjusted 1-minute bars.
+
+`option_regime` (no historical option chains) is not supported.
+`news_sentiment` runs on the headline archive (see News headlines below). `--hours` sets the simulated clock per day (default
+`09:25-16:05`); `--continuous` forces a single run across days. A continuous
+run (also every multi-day algo) uses `--hours` only for the first day's start
+and the last day's end: in between, the clock runs through the nights and the
+algo trades whenever the data has bars. So `--hours 09:30-16:00` on bars
+fetched with `--ext` still trades extended hours; for a regular-hours-only
+run use RTH-only bars (the default `fetch`), where the algo gets no prices
+outside the session (every earlier `soxl_soxs` run on RTH bars traded only
+09:30-16:00). The CLI prints this as a note on continuous runs.
+
+## Daily strategies
+
+`python -m backtest daily` (`daily.py`, strategies in `daily_strategies.py`)
+tests strategies that hold for days to months on daily closes only, years
+in under a second. A strategy is a function of a `Context` (closes, returns
+and volatility up to today, never later) that returns target weights. The
+engine holds them close to close, lets them drift with prices, charges
+`--cost-bps` on the traded weight, and parks idle weight in `--cash`
+(default BIL). It prints CAGR, volatility, Sharpe over cash, max drawdown
+and turnover next to baselines (`--vs`, default SPY buy-and-hold and a
+monthly-rebalanced 60/40 SPY/AGG), for the whole run and, with `--split`,
+before and after the split date (tune / judge).
+
+```bash
+python -m backtest fetch --data backtest/data/xasset --days 1 --daily "15 Y" --adjusted \
+    --symbols SPY,EFA,EEM,IEF,TLT,GLD,DBC,VNQ,AGG,BIL
+python -m backtest daily tsmom --data backtest/data/xasset --from 2012-12-03 --split 2019-07-01
+python -m backtest daily dual_momentum --schedule daily --set risk=SPY,EFA --vs hold:SPY
+```
+
+Built in: `tsmom` (time-series momentum, long/flat, inverse-vol),
+`dual_momentum` (the rule of `etf_dual_momentum_algo.py`), `hold:SYM`,
+`mix:SYM=W,...`. Add a factory to `STRATEGIES` for a new idea. Use adjusted
+daily bars, because TRADES bars leave dividends out. History before `--from`
+is the strategy's warm-up. It doesn't model intraday fills: it's for
+deciding whether an idea is worth building as an algo, which the minute
+backtester then checks.
+
+### Index signals (VIX and friends)
+
+`fetch --index VIX,VIX3M,VIX9D --daily "20 Y"` saves daily closes of CBOE
+indexes (`/market/history?index=CBOE`; `--index-exchange` for others) next
+to the ETFs, so a strategy can read them like any symbol and never trade
+them. IB serves VIX from 2006, VIX3M from 2009-08, VIX9D from 2018. Index
+closes print at 16:15, after the close a strategy trades at, so read them
+lagged one session (`daily_strategies._before_today`). VIX can double in a
+day (2018-02-05 x2.16), which the suspect-move check flags as a "move":
+don't `--drop-suspect` a VIX run, it would blank the signal on its biggest days.
+
+```bash
+python -m backtest fetch --data backtest/data/vix --days 0 --daily "20 Y" --adjusted --symbols SPY,BIL,AGG
+python -m backtest fetch --data backtest/data/vix --daily "20 Y" --index VIX,VIX3M,VIX9D
+python -m backtest daily vix_term --data backtest/data/vix --schedule daily --split 2019-07-01 \
+    --set threshold=1.05 --set days=3 --vs hold:SPY
+python -m backtest daily vol_managed --data backtest/data/vix --schedule daily --set target=15
+```
+
+`vix_term`: hold `asset` (SPY) while the `days`-session mean of VIX/VIX3M up
+to yesterday is below `threshold`, else `safe` (BIL; also before VIX3M
+exists). `vol_managed`: SPY weight min(1, `target` / yesterday's VIX), the
+rest BIL. On 2011-12..2026-11 they reproduce the 2026-11-20 scratch test
+(term 1.00/1 day Sharpe 0.78 / 0.54 vs SPY 1.06 / 0.65 before / after
+2019-07; vol-managed 15: 0.97 / 0.63).
+
+### Point-in-time universe (`--universe`)
+
+A stock list picked today (today's large caps) holds the later winners and
+none of the companies that dropped out, so equal-weighting it looks great
+and any cross-sectional rule is skewed toward what the winners had in
+common. `--universe CSV` (`universe.py`) gives the strategy the index as it
+was: `ctx.members` is that day's members with a bar that day, and
+`ew:members` is the matching baseline (equal weight across them, monthly).
+The CSV has `date,tickers` rows (members on that date, comma-joined;
+`BRK.B` becomes IB's `BRK B`); between rows the latest earlier row applies.
+
+The S&P 500 file comes from [fja05680/sp500](https://github.com/fja05680/sp500)
+(MIT; 1996-2019 from Andreas Clenow's *Trading Evolved*, Norgate data;
+maintained by hand since). It isn't in git: download
+`S&P 500 Historical Components & Changes (Updated).csv` pinned to a commit
+into `backtest/data/sp500/components.csv` and note the commit. Use 2001
+onwards (the first years list only ~487 names), and expect the last
+snapshot to lag the index by weeks to months.
+
+```bash
+python -m backtest fetch --data backtest/data/sp500px --days 0 --daily "15 Y" --adjusted \
+    --symbols <every member IB knows>,SPY,BIL
+python -m backtest daily ew:members --data backtest/data/sp500px \
+    --universe backtest/data/sp500/components.csv --vs hold:SPY --split 2019-07-01
+```
+
+Survivorship remains: IB has no history for delisted stocks (acquired,
+bankrupt), so those members are missing. The run prints the share of the
+index that had a bar at each rebalance (min / median / last); report it
+with any result. Tickers are as of each date and some get reused by a
+later company, which the IB symbol can't tell apart.
+
+Every `daily` run (members only with `--universe`) and every `fetch --daily`
+warns about closes that move above x2 or below x0.4 in a day, labelled by
+`daily.classify_move`:
+- `glitch`: one bad bar, back near the previous close the next day (or the
+  bar after one). CMCSA 2017-02-17 sits at half price in IB's TRADES and
+  ADJUSTED_LAST bars alike.
+- `split`: a step by a whole split ratio (x2, x3, x4 ... within 3%) that
+  stays, e.g. VFC's 4:1 on 2013-12-23 left unadjusted, GOOG x2 on
+  2014-04-03 (the class C share split).
+- `move`: neither, e.g. real news (MRNA 2026-08-19 x2.77) or a reused ticker.
+
+The labels are hints: a real x2 day can look like a split (GME 2021-02-24
+x2.04). `--drop-suspect` blanks every flagged bar, which handles all three:
+a daily return needs both bars, and every signal window spanning the jump
+contains the blank. On `sp500px` the 4 member moves are CMCSA (glitch), GOOG
+and VFC (split) and MRNA (move); 71 more fall outside membership (reused
+tickers such as STI, CPWR, SBNY after its failure).
+
+Checked against real funds (2012-12..2026-08, 620 of 800 members priced,
+median coverage 85%): `ew:members` vs RSP (equal-weight S&P 500 ETF)
+daily correlation 0.996, tracking error 1.5%/y, +0.9%/y ahead (RSP's fee
+and the survivorship that remains); a low-vol N100 / 252-day, inverse-vol,
+quarterly strategy vs SPLV: 0.993, 1.7%/y, +0.5%/y.
+
+## Simulated vs real fills
+
+`python -m backtest reconcile ALGO` (`reconcile.py`) re-runs the algo on
+today's bars and lines its simulated round trips up with the real ones. The
+real ones come from `/orders/executions` filtered by `orderRef algo:<key>`:
+partial fills are merged per order and paired first in, first out, longs and
+shorts. Trades are matched by symbol, side and entry within
+`--match-seconds` (300). The report shows both sides per trade, the P&L gap
+on matched trades, and trades only one side made. IB keeps only today's
+fills, so run it after the algo's day, with the overrides it ran with:
+
+```bash
+python -m backtest reconcile orb --data backtest/data/orb1123 --fetch
+```
+
+The algo's pinned dashboard configuration (`run_env` in
+`algo_service.ALGOS`; ORB: the forward test's 20 `ORB_SYMBOLS`) is added as
+`env.` overrides unless `--set` names them, so a run started from the
+dashboard is simulated with what it really ran (an algo started by hand
+with something else needs that `--set`). `--fetch` first saves today's bars
+for the traded symbols and that pinned universe (what it could have
+traded), plus any listed (`--fetch A,B`). Use a separate
+`--data` folder for a partial day. `--executions FILE` reads saved fills
+instead.
+
+Every run also records the day's totals (trades and P&L on each side,
+matched, one-side-only, the matched P&L gap, positions still open, the
+overrides) in a running tally, `backtest/results/reconcile_tally.csv`, one
+row per algo and day (a re-run replaces that day's row), and prints the
+algo's totals over all its days. A paper forward test is judged on those
+totals. Each trade is also kept, real and simulated side by side (entry and
+exit time and price, P&L; a side that didn't trade is blank), in
+`reconcile_trades.csv` beside the tally, and the run prints the mean entry
+gap over every matched trade so far, real minus simulated in % (positive =
+the real fill was worse), with its t, judged over weeks rather than one day.
+That gap mixes two things, so it is also split using the simulator's own
+quote at the real entry's second (`sim_quote_at_real_entry`: the ask for a
+long, the bid for a short): *timing* = that quote vs the sim's fill (the sim
+entered at another moment, e.g. a borderline breakout decided on a forming
+bar: strategy noise, not a fill error) and *fill* = the real fill vs that
+quote (the fill model's share; ORB's limit crosses the touch by up to 0.1%).
+On 2026-11-23 BA's real entry was 0.32% worse, 0.30% of it timing (the sim
+had entered 25 s earlier, lower). Only the fill part is evidence about the
+fill model. `--tally FILE` records elsewhere; `--tally ''` doesn't record (a
+partial-day check, say).
+
+An algo with an entry in `reconcile.EXPECTATIONS` (ORB: -$2.0 net per trade,
+sd $11, 1-4 trades a day, worst single loss $25, from its 20-symbol
+backtests) also gets the forward test's pre-registered checks under the
+totals, each `OK`, `OUTSIDE` or `WAIT` (too few trades or days to judge):
+the real mean per trade against -2.0 +/- 2 sd / sqrt(N), judged from 40
+trades; real trades per day, judged from 5 days; the summed sim - real P&L
+against its noise, 2 sd x sqrt(sim + real trades) / sqrt(2) (outside it,
+check the fill model); and today's worst real trade against the loss limit
+(outside it, check that trade's stop and size). Write an algo's expectation
+down from its backtests before its paper days are read, not after.
+
+Read it per algo. For ORB on 2026-11-19 the one trade matched to $0.20. On
+11-20 only 2 of 5 matched, though the opening ranges were identical: ORB
+checks volume on the minute that is still forming, so a breakout near the
+1.2x threshold enters or not depending on when in the minute it looks. There,
+compare totals over many days, not trade by trade.
+
+### Paper scorecard, every algo
+
+```bash
+python -m backtest scorecard                     # after the close; any time is fine
+python -m backtest scorecard --date 2026-11-24   # a saved day again
+```
+
+Saves today's fills to `backtest/data/executions/<day>.json` (IB forgets them
+overnight, so run it daily), then shows each algo's real trades after
+commissions, what it still holds, its totals over the saved days, and anything
+outside the expectation written down for it (`reconcile.EXPECTATIONS`). Trips
+are built over all saved days, so multi-day positions count once, on the day
+they close; days are New York dates. The saved file also feeds `reconcile
+--executions` later. A fill without an algo's tag (a close by hand) trades
+against shares held by hand first, as the ownership ledger has it, and what is
+left closes the algo's lot: those trades count in its totals and checks, and
+are reported as closed by hand. (`reconcile` still lists such a lot as open.)
+
+End-to-end tests of an algo's order path on paper trade under that algo's tag.
+List their fills in `backtest/data/executions/excluded.json`
+(`[{"execId": "...", "reason": "orb adoption e2e"}]`) and the scorecard leaves
+them out of every total; each row says how many were left out.
+
+A day saved before its after-hours close (20:00, 17:00 on an early close) is
+incomplete: IB has dropped the fills after the save. A lot still open at the
+end of such a day whose algo's next fill opens the same side again was closed
+in the lost window (no algo adds to a position), so it is dropped from the
+trips and reported; a lot the next fill closes (a multi-day hold) is kept.
+Save times are in `executions/saved.json` (file times for older days). Run it
+after 20:00 (the 20:07 evening save) so no day is incomplete.
+
+## How it fits together
+
+- `vclock.py` — an asyncio loop whose clock jumps to the next timer, wired
+  into `app.core.clock` (which `now_ny()` and the algos' timers read).
+- `data.py` — bar files. `fetch.py` — pulls them from the backend (paging
+  back with `GET /market/history?end=`), or generates fake ones.
+- `synth.py` — the market model. `broker.py` — orders, fills, positions.
+- `server.py` — the backend's REST surface over those two (`SimHTTP` replaces
+  `BackendClient.http`).
+- `runner.py` — runs an algo for a window; workers are fresh processes.
+  The algo's ledger / journal / open-trade files go to a temp folder per run,
+  never `backend/algo/logs/`.
+- `report.py` — statistics. `book.py` / `edge.py` / `calibrate.py` —
+  recorded books, the edge measurement and the simulated-vs-recorded comparison.
+  `daily.py` / `daily_strategies.py` — the daily-close portfolio backtester.
+  `reconcile.py` — today's simulated trades vs the algo's real fills.
+  Tests: `tests/test_backtest.py`, `tests/test_book_recorder.py`,
+  `tests/test_backtest_daily.py`, `tests/test_backtest_reconcile.py`.
+
+## Measuring the real edge
+
+`sim.edge` does not have to be guessed. `algo/utils/book_recorder.py` (the **Book
+Recorder** card on the dashboard; it places no orders) saves the live Level 2
+book of the top-trade-rate names during the regular session:
+
+```bash
+python backend/algo/utils/book_recorder.py      # or Start on its dashboard card
+cd backend && python -m backtest edge     # what the recordings say
+```
+
+- Every 5 minutes (`REC_WATCH_SECONDS`) it takes the next 3 scanner symbols
+  (`REC_DEPTH_LINES`; same eligibility as the algo; `REC_SYMBOLS=A,B` records
+  a fixed list instead) and reads each book once a second. A symbol leaving
+  its turn keeps a plain quote track for 3 minutes (`REC_FOLLOW_SECONDS`), so
+  its last reads still have a price to be compared with.
+- Every scanner name it sees during the session is added to
+  `data/scanner/<date>.json` (first seen first, merged with a `fetch
+  --scanner` list; not with `REC_SYMBOLS`): the day's backtest universe.
+- Files: `data/book/<date>/<SYMBOL>.csv` (`book.py`): time, touch, the algo's
+  imbalance and the five best prices per side. About 10 MB a day.
+- IB allows 3 depth requests at once. Stop top trade rate and order flow
+  imbalance while recording, or split the lines (`TTR_DEPTH_LINES=2` with
+  `REC_DEPTH_LINES=1`); otherwise both get holes (error 309).
+
+### Spreads outside the regular session
+
+The spread model (`synth.py`: a base, a term for the bar's range and a
+liquidity term from the day's average dollar volume) was fitted on RTH
+books. `algo/utils/quote_recorder.py` (the **Quote Recorder** dashboard
+card) records the real quote every 5 s in every session to
+`data/quotes/<date>/<SYMBOL>.csv` (`quotes.py`), and
+
+```bash
+python -m backtest spreads --data backtest/data/ext            # all bar days vs all recordings
+python -m backtest spreads --data backtest/data/ext --same-days  # like for like, after fetching those days
+```
+
+prints the recorded and simulated median (p90) spread in bp per window
+(overnight 20-04, pre-market 04-07 and 07-09:30, regular, after hours
+16-20) and their ratio. Only live, two-sided quotes count; a window needs 30
+quotes. IB has no 1-minute bars overnight, so that window has no simulated
+side (the backtester can't simulate the overnight session). First reading
+(2026-11-23 00:22-03:30, overnight only, against 40 extended-hours days):
+real overnight medians SOXL 5.6, SOXS 11.4, TSLA 9.7, NVDA 6.7, SPY 1.1,
+QQQ 1.3 bp, against simulated pre-market medians of 3.3, 3.7, 1.3, 1.3,
+0.7, 0.9; the simulator's extended-hours spreads come out *narrower* than
+its RTH ones, since bar ranges shrink and the liquidity term is the whole
+day's.
+
+`python -m backtest calibrate` (`calibrate.py`) reads the simulator's book at
+the very seconds each recorded one was read and puts the two side by side:
+imbalance spread, standing lean, persistence after 1 / 5 / 30 s, entry
+signals per hour, how often the quote moves. Symbols are split into
+tick-constrained (a tick of 4 bps of the price or more) and the rest. It
+needs 1-minute bars for the recorded days (`fetch --symbols ... --days 5`,
+`--data` for another folder); `--set sim.NAME=value` tries a parameter. The
+book model's defaults were set this way (one session, 12 symbols, so re-run
+it as recordings accumulate):
+
+- low-priced, penny-wide stocks: the book leans one way for minutes and
+  changes smoothly (the `*_tick` parameters), and the quote stays put while
+  trades print inside it — the model used to move it in a third of all
+  seconds, the recordings in 2%;
+- the imbalance's spread (`imb_sigma` 0.25, was 0.35): over 3 recorded
+  days (2026-11-16..18, 300+ symbol-days) the real book reads |imbalance|
+  >= 0.5 in 4-5% of seconds on the other stocks; at 0.35 the model did in
+  14-15% and fired the top-trade-rate entry signal ~3x as often (37 vs 12 an
+  hour). Fitted on Nov 16-17, confirmed on Nov 18;
+- still open: on the other stocks the recorded imbalance keeps a
+  correlation of about 0.06-0.11 after 30 s, the model's is near 0, and the
+  model still signals more often than the recordings (13 vs 0-12 an hour);
+- depth and level spacing are *not* fitted. The depth feed shows part of the
+  market (on high-priced names its best prices sit outside the real quote),
+  so it tells how the signal looks, not how much liquidity an order meets.
+
+`python -m backtest edge` (`edge.py`) reports:
+
+1. the correlation between the imbalance and the move over the next 5 to
+   120 s, in the simulator's units (the move divided by the symbol's
+   per-second volatility x sqrt(seconds), clipped at 3), for a single read
+   and for the 5-read mean, with a 90% interval from resampling symbol-days;
+2. what followed the entry signal: how often the mid went its way, by how
+   many basis points, next to the half-spread an entry pays;
+3. the same measurement on the simulator's own book at `sim.edge` 0, 0.1,
+   0.2 and 0.3 (30 recorded symbol-days, about a minute), and from that the
+   `sim.edge` the recordings correspond to. Backtest with that value (and the
+   ends of its interval). The interval covers the recordings' noise, not the
+   simulator's; fewer simulated symbol-days left the simulator's own
+   correlation at edge 0 off by up to ±0.03.
+
+It says so when there is too little data (under 20 symbol-days or 50,000
+reads). `--from` / `--to` pick days, `--enter` / `--last-min` the signal
+thresholds, `--horizon` the `sim.edge_horizon` to calibrate at, `--json FILE`
+saves the numbers.
+
+## News headlines
+
+`python -m backtest fetch --news AAPL,NVDA,...` adds each symbol's IB
+headlines to `backtest/data/news/<SYMBOL>.jsonl` (`backtest/news.py`; one
+JSON object per line, oldest first: `time` in UTC with its offset,
+`providerCode`, `articleId`, `headline`). IB keeps Dow Jones headlines
+(DJ-N, DJ-RTA, DJ-RTE) for about six months on a rolling window and
+Briefing.com (BRFG, BRFUPDN) sparsely back to late 2023, so what isn't
+archived in time is gone: run it at least monthly (a rerun takes well under
+a second per symbol when nothing is new). Each run pages back from now with
+`/news/headlines?start=` (an exclusive "before" cursor; the next one is the
+page's oldest minute + 1, since a page can end mid-minute) until it meets
+the archive, then merges by `articleId`. A failed request saves nothing for
+that symbol, so a later run can't leave a gap behind a partial one.
+
+The simulator serves the archive as `/news/headlines/{symbol}` (newest
+first, with `total_results`, `provider_codes` and the `start` cursor), each
+headline `sim.news_delay` seconds (default 60) after its stamp: stamps are
+whole minutes and a story reaches the feed after it is stamped, so serving
+it at the stamp would be look-ahead. Sweep `sim.news_delay` (e.g. 60, 180,
+600) before trusting a fast-reaction result. `--news-dir` picks another
+archive. `news_sentiment` runs continuously (like the multi-day algos), since
+it holds across sessions and a restart would baseline the night's headlines
+as seen. Only headlines: article bodies aren't archived or served. A backtest
+needs 1-minute bars (with `--ext`) for the same symbols and months.
+
+First run (2026-11-23, 20 symbols: the news algo's 8 plus ORB's): 33,057
+headlines in 12 s, about 31,000 of them June-November 2026, 5.9 MB. ETFs
+carry few (SPY 51, QQQ 66, IWM 53): news is per company.
+
+## Recorded scans
+
+IB keeps no scanner history, so the Scan Recorder
+(`algo/utils/scan_recorder.py`) saves the scans in `backtest.scans.JOBS` on
+every trading day to `data/scans/<date>/<CODE>.csv` (see `scans.py`). Two
+pieces turn a recorded day into a backtestable one:
+
+- `python -m backtest fetch --scans 2026-11-24,2026-11-25` fetches 1-minute
+  bars for every name recorded on each of those days, ending that day (one
+  5-day request per name and day unless `--days` says otherwise; add `--ext`
+  for extended hours and `--daily "1 Y"` for daily bars, fetched once per
+  name). Run it the same evening or any time within the months IB keeps
+  1-minute bars. `--scans-dir` reads recordings from elsewhere.
+- The simulator answers `/watchlist/scan/{code}` from the recordings
+  (`scans.SimScans`; `run` / `sweep --scans-dir`): at sim time it returns
+  the day's latest snapshot whose real recording time (`ts`) is at or before
+  it, cut to `limit`. Before the day's first snapshot, or for a day or scan
+  never recorded, it answers 404 instead of an empty list, so a gap in the
+  recordings can't pass for a day with nothing in play. Filters in the
+  request are ignored: the snapshot is what the recorder asked for.
+
+An algo that picks its universe from a scan runs unmodified this way; a
+backtest is only as wide as the recorded days.
+
+## Getting closer to reality
+
+Beyond the edge, the model's other knobs can be calibrated too: compare a backtest of
+a day the live algo traded with that day's `top_trade_rate_journal.csv`
+(trade count, fill prices, R multiples) and adjust `sim.*` until they agree.
+Real historical depth (e.g. Databento MBP-10) or the recorder's files (they
+hold the book itself, not only its imbalance) could later replace the
+modelled book behind the same `MarketSim.book()` call.
+
+## top_trade_rate exits on 5-second bars (`exits.py`)
+
+Minute bars hide what an exit needs: a gain that lasts 20 seconds. `python -m
+backtest exits fetch --days DAY,...` pulls IB's 5-second `BID_ASK` and `TRADES`
+bars for every journal trade's window (entry to exit + 60 min, capped at 15:56,
+merged per symbol-day; 11 s apart for IB's pacing) into `data/ttr_5s/<day>/`.
+`python -m backtest exits replay --days ... [--ladder ...]` replays each real
+trade from its real entry along those bars (1-minute `ttr_dyn` bars where they
+end), with the stop, trail trigger and trail start the algo really placed (read
+from its run logs: the stop is priced off the entry limit, not fill +- R) and
+trade prints clipped to the bid / ask range. It prints:
+
+- **validity**: the shipped exit as logged vs the journal's real R (11-24 / 11-25:
+  corr +0.99, mean gap -0.024 R, mean |gap| 0.051 R over 54 trades). Trust a
+  ladder's numbers only on days where this holds.
+- per exit: mean / median R, **failure** (never above entry + all costs: the
+  entry's doing), **give-back** (above the cost line, then a loss), **capture**
+  (net / peak gain of the trades that got above the cost line).
+- the challenger minus the shipped ladder per trade, without its largest
+  difference, paired t, and per day.
+
+`--ladder` fields: `be` (R past the cost line that moves the stop to the cost
+line; `be_entry` counts from entry, as the shipped exit), `lock=AT:LOCK` (lock
+entry + LOCK R once the best is AT R past entry; repeatable), `trail` (R where
+the trail starts), `w` (its width in R below the third tier; the algo's tiers
+above). Limits: fills are modelled (stop or gapped open, less the half spread),
+manual / outage exits are not modelled (`stop`, `trail`, `eod` only).
+
