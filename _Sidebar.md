@@ -1,6 +1,7 @@
 - [[Home]]
 - [[Setup]]
 - [[Runbook]]
+- [[Data]]
 - [[API]]
 - [[Algos]]
 - [[Backtester]]
