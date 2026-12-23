@@ -4,6 +4,7 @@
 - [[Data]]
 - [[API]]
 - [[Algos]]
+- [[Agents]]
 - [[Backtester]]
 - [[Dashboard]]
 - [[Architecture]]
