@@ -3,6 +3,7 @@
 - [[Runbook]]
 - [[Data]]
 - [[API]]
+- [[MCP]]
 - [[Algos]]
 - [[Agents]]
 - [[Backtester]]

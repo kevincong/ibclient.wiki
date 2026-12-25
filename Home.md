@@ -7,8 +7,12 @@
   <img src="https://github.com/kevincong/ibclient/raw/main/docs/images/banner-light.png" width="100%" alt="ibclient: an open-source algo trading desk for Interactive Brokers">
 </picture>
 
-A trading desk, twelve algos, a backtester that runs the same algo code on simulated time, an MCP server for
-Claude and, in development, a Claude agent that reads company news and places its own paper orders.
+# Algorithmic trading for Interactive Brokers, in Python
+
+ibclient is an open-source trading platform for Interactive Brokers (IBKR): a trading desk in the browser, twelve
+algos (trading bots you start and stop one by one), a backtester that runs the same algo code on simulated time, and
+an [MCP server](MCP) that lets Claude see your account and trade it. In development: an AI agent that
+reads company news and places its own paper orders.
 **Every algo carries the verdict of its own tests, and so far none has a proven edge.**
 
 [![CI](https://github.com/kevincong/ibclient/actions/workflows/ci.yml/badge.svg)](https://github.com/kevincong/ibclient/actions/workflows/ci.yml)
@@ -22,6 +26,7 @@ Claude and, in development, a Claude agent that reads company news and places it
 [Setup guide](Setup) ·
 [Algos](#the-algos) ·
 [Agents](#trading-agents) ·
+[Claude (MCP)](MCP) ·
 [Runbook](Runbook) ·
 [Data and backup](Data) ·
 [API](API) ·
@@ -110,7 +115,7 @@ ownership ledger), so a position you place by hand is never touched by an algo.
 | **Research data** | Recorders that place no orders save what IB cannot give back (every tick of SPY and QQQ, Level 2 books, scanner lists, fills); finished days become verified Parquet and the lot is copied to a private S3 bucket by an upload-only user |
 | **Backtester** | Runs the **unmodified algos** against a simulated backend on simulated time (about a second per trading day), with real spreads, a modelled order book, IBKR commissions and a paper scorecard |
 | **Dashboard** | KPIs, scanner, chart, risk-sized order ticket, options panel with payoff diagram, positions with stop coverage, algo monitor with live logs, backtest and scorecard panels |
-| **Claude** | MCP server with orders, options, `get_status`; drive a session from your phone with Remote Control; an optional hourly research loop |
+| **Claude** | [MCP server](MCP) with orders, options, `get_status`; drive a session from your phone with Remote Control; an optional hourly research loop |
 | **Discord** | Fills, an hourly summary and alerts (disconnects, missing stops, errors) on your phone |
 | **Tests** | A large pytest suite that runs **without IBKR** (mocked backend, in-process ASGI) and covers whole trading days and the agents' whole workflow, plus CI on every PR; smoke tests for the real backend and paper TWS |
 
@@ -222,6 +227,21 @@ hours, and watch it fill. Interactive API docs are at <http://localhost:8000/doc
 - **Kill switches.** Cancel-all and flatten-all on the dashboard and as API calls.
 - **No credentials.** You log in to TWS yourself; the project never sees your password.
 
+## Questions and answers
+
+**Can Claude trade my Interactive Brokers account?** Yes, through the [MCP server](MCP). It reads your
+positions and prices and places orders, and it is told to ask you first. Start with a paper account.
+
+**Do the trading bots make money?** None has a proven edge. [The table above](#the-algos) says how each one did.
+
+**Can I backtest my own strategy?** Yes. Write it once, as an algo: the [backtester](Backtester) runs
+that same code on past days, with spreads and IBKR's commissions.
+
+**What can it trade?** US stocks and ETFs, and options on them. No futures, forex, crypto or index options.
+
+**Does it work with IB Gateway?** Yes, with TWS or IB Gateway, 10.51 or newer
+([settings](Setup#3-tws--ib-gateway-settings)).
+
 ## Documentation
 
 | | |
@@ -230,6 +250,7 @@ hours, and watch it fill. Interactive API docs are at <http://localhost:8000/doc
 | [docs/runbook.md](Runbook) | Day-to-day commands: checks, start / stop, deploy, after the close, backtests, working from a second machine |
 | [docs/data.md](Data) | Research data: what is recorded, the four tiers, tick days as Parquet, the S3 backup, restore and bucket setup |
 | [docs/api.md](API) | The REST API |
+| [docs/mcp-server.md](MCP) | The MCP server: Claude reads and trades an IBKR account. Set-up, tools, what protects you |
 | [backend/algo/README.md](Algos) | Every algo: rules, risk, operations, private algos |
 | [backend/agents/README.md](Agents) | The trading agents: workflow, limits, records, testing (in development) |
 | [backend/backtest/README.md](Backtester) | The backtester, its data and what it models |
