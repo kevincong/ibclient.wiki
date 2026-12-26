@@ -141,8 +141,8 @@ dashboard card. None has passed the bar for more than paper trading.
 | `pairs_stat_arb` | Market neutral | Multi-day | Lost on ETF and stock pairs |
 | `option_regime` | Defined-risk options | Multi-week | Untested: the backtester has no option history |
 
-Plus six non-trading tools (Book, Quote, Scan and Tick recorders for research data, a memory
-recorder for this machine, and the Discord notifier). Strategy details, risk rules and when to turn each on or off:
+Plus seven non-trading tools (Book, Quote, Scan and Tick recorders for research data, a memory
+recorder for this machine, the Discord notifier, and a reader that lets Claude judge results releases). Strategy details, risk rules and when to turn each on or off:
 [backend/algo/README.md](Algos). You can add your own without publishing
 them: see [Private algos](Algos#private-algos).
 
